@@ -1,0 +1,749 @@
+#!/usr/bin/env python3
+"""calctl — control Apple Calendar from the command line.
+
+A companion to remctl (Apple Reminders CLI): a Python front-end that
+talks to EventKit through a small compiled Swift bridge.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from datetime import datetime, date, time, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import calctl_ics as ics
+import calctl_serialization as ser
+from calctl_dates import (
+    DateParseError, day_range, month_range, parse_alarm, parse_duration,
+    parse_when, week_range,
+)
+from calctl_runtime import (
+    CONFIG_PATH, CalctlError, assign_ids, load_config, resolve_id,
+    run_bridge, save_config, find_bridge,
+)
+
+VERSION = "0.1.0"
+
+ISO = "%Y-%m-%dT%H:%M:%S"
+
+
+def iso(dt: datetime) -> str:
+    return dt.strftime(ISO)
+
+
+# ---------------------------------------------------------------------------
+# Fetching + output helpers
+
+def fetch_events(start: datetime, end: datetime, calendars=None) -> list[dict]:
+    payload = {"start": iso(start), "end": iso(end)}
+    if calendars:
+        payload["calendars"] = calendars
+    events = run_bridge("events", payload) or []
+    # all-day events first within a day, then by start time
+    events.sort(key=lambda e: (ser.parse_iso(e["start"]).date(), not e.get("allDay"), e["start"]))
+    return events
+
+
+def output_events(events: list[dict], args, **kwargs) -> None:
+    ids = assign_ids([e["id"] for e in events])
+    if getattr(args, "json", False):
+        print(ser.events_json(events, ids))
+    elif getattr(args, "format", "human") == "table":
+        ser.print_events_table(events, ids)
+    else:
+        ser.print_events(events, ids, **kwargs)
+
+
+def list_range(args, start: datetime, end: datetime, **kwargs) -> None:
+    events = fetch_events(start, end, getattr(args, "calendar", None))
+    output_events(events, args, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Viewing commands
+
+def cmd_today(args):
+    start, end = day_range(date.today())
+    list_range(args, start, end)
+
+
+def cmd_tomorrow(args):
+    start, end = day_range(date.today() + timedelta(days=1))
+    list_range(args, start, end)
+
+
+def cmd_upcoming(args):
+    start = datetime.now().replace(second=0, microsecond=0)
+    end = datetime.combine(date.today() + timedelta(days=args.days), time(0, 0)) + timedelta(days=1)
+    list_range(args, start, end)
+
+
+def cmd_week(args):
+    cfg = load_config()
+    d = date.today() + (timedelta(days=7) if args.next else timedelta())
+    start, end = week_range(d, cfg.get("week_start", "monday"))
+    list_range(args, start, end)
+
+
+def cmd_month(args):
+    d = date.today()
+    if args.next:
+        d = (d.replace(day=1) + timedelta(days=32)).replace(day=1)
+    start, end = month_range(d)
+    list_range(args, start, end)
+
+
+def cmd_agenda(args):
+    start_dt, _ = parse_when(args.start)
+    start = datetime.combine(start_dt.date(), time(0, 0))
+    if args.end:
+        end_dt, _ = parse_when(args.end)
+        end = datetime.combine(end_dt.date(), time(0, 0)) + timedelta(days=1)
+    else:
+        end = start + timedelta(days=1)
+    if end <= start:
+        raise CalctlError("end of range is before its start")
+    list_range(args, start, end)
+
+
+def cmd_next(args):
+    now = datetime.now()
+    events = fetch_events(now, now + timedelta(days=90), args.calendar)
+    upcoming = [e for e in events if ser.parse_iso(e["start"]) >= now and not e.get("allDay")]
+    output_events(upcoming[: args.count], args)
+
+
+def cmd_now(args):
+    now = datetime.now()
+    events = fetch_events(now - timedelta(days=1), now + timedelta(minutes=1), args.calendar)
+    current = [
+        e for e in events
+        if ser.parse_iso(e["start"]) <= now < ser.parse_iso(e["end"]) and not e.get("allDay")
+    ]
+    if not current and not getattr(args, "json", False):
+        print("Nothing on right now.")
+        return
+    output_events(current, args, heading_dates=False)
+
+
+def cmd_free(args):
+    when, _ = parse_when(args.day) if args.day else (datetime.now(), True)
+    d = when.date()
+    work_start = datetime.combine(d, _parse_clock(args.start))
+    work_end = datetime.combine(d, _parse_clock(args.end))
+    if work_end <= work_start:
+        raise CalctlError("--to must be after --from")
+    events = fetch_events(*day_range(d), args.calendar)
+    busy = []
+    for e in events:
+        if e.get("allDay") or e.get("availability") == "free" or e.get("status") == "canceled":
+            continue
+        busy.append((ser.parse_iso(e["start"]), ser.parse_iso(e["end"])))
+    busy.sort()
+    gaps, cursor = [], work_start
+    for s, e in busy:
+        if s > cursor:
+            gaps.append((cursor, min(s, work_end)))
+        cursor = max(cursor, e)
+        if cursor >= work_end:
+            break
+    if cursor < work_end:
+        gaps.append((cursor, work_end))
+    gaps = [(s, e) for s, e in gaps if e > s and (e - s) >= timedelta(minutes=args.min or 0)]
+    if getattr(args, "json", False):
+        print(json.dumps([{"start": iso(s), "end": iso(e),
+                           "minutes": int((e - s).total_seconds() // 60)} for s, e in gaps], indent=2))
+        return
+    if not gaps:
+        print(f"No free slots on {ser.fmt_day(d)} between "
+              f"{work_start.strftime('%H:%M')} and {work_end.strftime('%H:%M')}.")
+        return
+    print(f"Free on {ser.fmt_day(d)}:")
+    for s, e in gaps:
+        mins = int((e - s).total_seconds() // 60)
+        print(f"  {s.strftime('%H:%M')}–{e.strftime('%H:%M')}  ({mins // 60}h{mins % 60:02d}m)"
+              if mins >= 60 else
+              f"  {s.strftime('%H:%M')}–{e.strftime('%H:%M')}  ({mins}m)")
+
+
+def _parse_clock(text: str) -> time:
+    dt, has_time = parse_when(text)
+    if not has_time:
+        raise CalctlError(f"expected a time of day, got {text!r}")
+    return dt.time()
+
+
+def cmd_search(args):
+    q = args.query.lower()
+    start = datetime.now() - timedelta(days=args.past)
+    end = datetime.now() + timedelta(days=args.days)
+    events = fetch_events(start, end, args.calendar)
+    hits = [
+        e for e in events
+        if q in (e.get("title") or "").lower()
+        or q in (e.get("location") or "").lower()
+        or q in (e.get("notes") or "").lower()
+    ]
+    output_events(hits, args)
+
+
+def cmd_show(args):
+    ident = resolve_id(args.event)
+    ev = run_bridge("get", {"id": ident})
+    if ev is None:
+        raise CalctlError(f"no event found for {args.event!r}")
+    ids = assign_ids([ev["id"]])
+    if args.json:
+        print(ser.events_json([ev], ids))
+    else:
+        ser.print_event_detail(ev, ids.get(ev["id"]))
+
+
+def cmd_calendars(args):
+    cals = run_bridge("calendars") or []
+    if args.json:
+        print(json.dumps(cals, indent=2, ensure_ascii=False))
+    else:
+        ser.print_calendars(cals)
+
+
+# ---------------------------------------------------------------------------
+# Editing commands
+
+def _resolve_start_end(args, cfg) -> tuple[datetime, datetime, bool]:
+    start, has_time = parse_when(args.start)
+    all_day = args.all_day or not has_time
+    if all_day:
+        start = datetime.combine(start.date(), time(0, 0))
+        days = args.days or 1
+        if args.end:
+            end_dt, _ = parse_when(args.end, base=start)
+            end = datetime.combine(end_dt.date(), time(0, 0)) + timedelta(days=1)
+        else:
+            end = start + timedelta(days=days)
+    else:
+        if args.end:
+            end, end_has_time = parse_when(args.end, base=start)
+            if not end_has_time:
+                raise CalctlError("--end needs a time when the event has a start time")
+            if end <= start:
+                raise CalctlError("--end must be after --start")
+        else:
+            dur = parse_duration(args.duration) if args.duration else \
+                timedelta(minutes=cfg.get("default_duration_minutes") or 60)
+            end = start + dur
+    return start, end, all_day
+
+
+def _recurrence_payload(args) -> dict | None:
+    if not args.repeat:
+        return None
+    freq_map = {"daily": "daily", "weekly": "weekly", "biweekly": "weekly",
+                "monthly": "monthly", "yearly": "yearly"}
+    rec = {"freq": freq_map[args.repeat], "interval": args.every or 1}
+    if args.repeat == "biweekly":
+        rec["interval"] = 2 * rec["interval"]
+    if args.count:
+        rec["count"] = args.count
+    if args.until:
+        until, _ = parse_when(args.until)
+        rec["until"] = iso(datetime.combine(until.date(), time(23, 59, 59)))
+    return rec
+
+
+def cmd_add(args):
+    cfg = load_config()
+    start, end, all_day = _resolve_start_end(args, cfg)
+    payload = {
+        "title": args.title,
+        "start": iso(start),
+        "end": iso(end),
+        "allDay": all_day,
+    }
+    calendar = args.calendar or cfg.get("default_calendar")
+    if calendar:
+        payload["calendar"] = calendar
+    if args.location:
+        payload["location"] = args.location
+    if args.notes:
+        payload["notes"] = args.notes
+    if args.url:
+        payload["url"] = args.url
+    alarms = [parse_alarm(a) for a in (args.alarm or [])]
+    if not alarms and cfg.get("default_alarm_minutes") is not None and not all_day:
+        alarms = [int(cfg["default_alarm_minutes"])]
+    if alarms:
+        payload["alarms"] = alarms
+    rec = _recurrence_payload(args)
+    if rec:
+        payload["recurrence"] = rec
+    ev = run_bridge("create", payload)
+    _confirm_event("Added", ev, args)
+
+
+def _confirm_event(verb: str, ev: dict, args):
+    ids = assign_ids([ev["id"]])
+    if getattr(args, "json", False):
+        print(ser.events_json([ev], ids))
+        return
+    num = ids[ev["id"]]
+    color = ser.use_color()
+    when = f"{ser.fmt_day(ser.parse_iso(ev['start']).date())} {ser.fmt_time_range(ev)}"
+    print(f"{verb} {ser.paint(f'[{num}]', ser.CYAN, color)} "
+          f"{ev.get('title') or '(untitled)'} — {when}"
+          + (f" ({ev['calendar']})" if ev.get("calendar") else ""))
+
+
+def cmd_edit(args):
+    ident = resolve_id(args.event)
+    payload: dict = {"id": ident, "span": "future" if args.future else "this"}
+    fields: dict = {}
+    if args.title is not None:
+        fields["title"] = args.title
+    if args.location is not None:
+        fields["location"] = args.location
+    if args.clear_location:
+        fields["location"] = None
+    if args.notes is not None:
+        fields["notes"] = args.notes
+    if args.clear_notes:
+        fields["notes"] = None
+    if args.url is not None:
+        fields["url"] = args.url
+    if args.clear_url:
+        fields["url"] = None
+    if args.calendar is not None:
+        fields["calendar"] = args.calendar
+    if args.alarm:
+        fields["alarms"] = [parse_alarm(a) for a in args.alarm]
+    if args.no_alarms:
+        fields["alarms"] = []
+
+    if args.start or args.end or args.duration:
+        current = run_bridge("get", {"id": ident})
+        if current is None:
+            raise CalctlError(f"no event found for {args.event!r}")
+        cur_start = ser.parse_iso(current["start"])
+        cur_end = ser.parse_iso(current["end"])
+        new_start = cur_start
+        if args.start:
+            new_start, has_time = parse_when(args.start)
+            if current.get("allDay") and not has_time:
+                new_start = datetime.combine(new_start.date(), time(0, 0))
+        if args.end:
+            new_end, _ = parse_when(args.end, base=new_start)
+        elif args.duration:
+            new_end = new_start + parse_duration(args.duration)
+        else:
+            new_end = new_start + (cur_end - cur_start)
+        if new_end <= new_start:
+            raise CalctlError("event end must be after its start")
+        fields["start"] = iso(new_start)
+        fields["end"] = iso(new_end)
+
+    if not fields:
+        raise CalctlError("nothing to change (see `calctl edit --help`)")
+    payload["fields"] = fields
+    ev = run_bridge("update", payload)
+    _confirm_event("Updated", ev, args)
+
+
+def cmd_move(args):
+    ident = resolve_id(args.event)
+    current = run_bridge("get", {"id": ident})
+    if current is None:
+        raise CalctlError(f"no event found for {args.event!r}")
+    duration = ser.parse_iso(current["end"]) - ser.parse_iso(current["start"])
+    new_start, has_time = parse_when(args.when)
+    if current.get("allDay"):
+        new_start = datetime.combine(new_start.date(), time(0, 0))
+    elif not has_time:
+        # keep the original wall-clock time, change the day
+        orig = ser.parse_iso(current["start"])
+        new_start = datetime.combine(new_start.date(), orig.time())
+    ev = run_bridge("update", {
+        "id": ident,
+        "span": "future" if args.future else "this",
+        "fields": {"start": iso(new_start), "end": iso(new_start + duration)},
+    })
+    _confirm_event("Moved", ev, args)
+
+
+def cmd_delete(args):
+    ident = resolve_id(args.event)
+    ev = run_bridge("get", {"id": ident})
+    if ev is None:
+        raise CalctlError(f"no event found for {args.event!r}")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise CalctlError("refusing to delete without --yes in non-interactive mode")
+        what = ev.get("title") or "(untitled)"
+        when = ser.fmt_day(ser.parse_iso(ev["start"]).date())
+        scope = " and all future occurrences" if args.future else ""
+        try:
+            answer = input(f"Delete “{what}” ({when}){scope}? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Not deleted.")
+            return
+    run_bridge("delete", {"id": ident, "span": "future" if args.future else "this"})
+    print(f"Deleted {ev.get('title') or '(untitled)'}.")
+
+
+# ---------------------------------------------------------------------------
+# Calendar management
+
+def cmd_calendar_create(args):
+    payload = {"title": args.title}
+    if args.color:
+        payload["color"] = args.color
+    if args.source:
+        payload["source"] = args.source
+    cal = run_bridge("calendar-create", payload)
+    print(f"Created calendar “{cal['title']}” ({cal.get('source', '?')}).")
+
+
+def cmd_calendar_rename(args):
+    cal = run_bridge("calendar-rename", {"title": args.title, "newTitle": args.new_title})
+    print(f"Renamed calendar to “{cal['title']}”.")
+
+
+def cmd_calendar_delete(args):
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise CalctlError("refusing to delete without --yes in non-interactive mode")
+        try:
+            answer = input(f"Delete calendar “{args.title}” and ALL its events? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Not deleted.")
+            return
+    run_bridge("calendar-delete", {"title": args.title})
+    print(f"Deleted calendar “{args.title}”.")
+
+
+# ---------------------------------------------------------------------------
+# Import / export / open
+
+def cmd_export(args):
+    if args.start:
+        start_dt, _ = parse_when(args.start)
+        start = datetime.combine(start_dt.date(), time(0, 0))
+    else:
+        start = datetime.combine(date.today(), time(0, 0))
+    if args.end:
+        end_dt, _ = parse_when(args.end)
+        end = datetime.combine(end_dt.date(), time(0, 0)) + timedelta(days=1)
+    else:
+        end = start + timedelta(days=args.days)
+    events = fetch_events(start, end, args.calendar)
+    text = ics.events_to_ics(events)
+    if args.output and args.output != "-":
+        Path(args.output).write_text(text)
+        print(f"Exported {len(events)} event(s) to {args.output}", file=sys.stderr)
+    else:
+        sys.stdout.write(text)
+
+
+def cmd_import(args):
+    if args.file == "-":
+        text = sys.stdin.read()
+    else:
+        text = Path(args.file).read_text()
+    events, warnings = ics.parse_ics(text)
+    for w in warnings:
+        print(f"calctl: warning: {w}", file=sys.stderr)
+    if not events:
+        raise CalctlError("no importable events found in file")
+    cfg = load_config()
+    calendar = args.calendar or cfg.get("default_calendar")
+    if args.dry_run:
+        for ev in events:
+            print(f"  would import: {ev['title']}  {ev['start']}"
+                  + (" (all-day)" if ev.get("allDay") else ""))
+        print(f"{len(events)} event(s) parsed; none imported (--dry-run).")
+        return
+    created = 0
+    for ev in events:
+        payload = dict(ev)
+        if calendar:
+            payload["calendar"] = calendar
+        run_bridge("create", payload)
+        created += 1
+    print(f"Imported {created} event(s)" + (f" into “{calendar}”." if calendar else "."))
+
+
+def cmd_open(args):
+    ident = resolve_id(args.event)
+    ev = run_bridge("get", {"id": ident})
+    if ev is None:
+        raise CalctlError(f"no event found for {args.event!r}")
+    url = f"ical://ekevent/{ev['id']}"
+    try:
+        subprocess.run(["open", url], check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        subprocess.run(["open", "-a", "Calendar"], check=False)
+    print(f"Opened “{ev.get('title') or '(untitled)'}” in Calendar.")
+
+
+# ---------------------------------------------------------------------------
+# Setup / diagnostics
+
+def cmd_doctor(args):
+    ok = True
+
+    def check(label, good, detail=""):
+        nonlocal ok
+        mark = "✓" if good else "✗"
+        if not good:
+            ok = False
+        print(f" {mark} {label}" + (f": {detail}" if detail else ""))
+
+    print(f"calctl {VERSION}")
+    check("python", sys.version_info >= (3, 9), sys.version.split()[0])
+    check("platform is macOS", sys.platform == "darwin", sys.platform)
+    bridge = find_bridge()
+    check("calctl-bridge compiled", bridge is not None,
+          str(bridge) if bridge else "run ./install.sh --bootstrap")
+    if bridge:
+        try:
+            status = run_bridge("status") or {}
+            check("EventKit reachable", True,
+                  f"macOS {status.get('macos', '?')}, EventKit ok")
+            auth = status.get("authorization", "unknown")
+            check("calendar access", auth in ("fullAccess", "authorized"), auth)
+            if auth not in ("fullAccess", "authorized"):
+                print("   → run `calctl onboard` to request access, or enable calctl in")
+                print("     System Settings > Privacy & Security > Calendars")
+        except CalctlError as e:
+            check("EventKit reachable", False, str(e))
+    cfg = load_config()
+    check("config", True, str(CONFIG_PATH) if CONFIG_PATH.exists() else "using defaults")
+    if cfg.get("default_calendar"):
+        print(f"   default calendar: {cfg['default_calendar']}")
+    sys.exit(0 if ok else 1)
+
+
+def cmd_onboard(args):
+    print("Requesting Calendar access (macOS may show a permission dialog)…")
+    granted = run_bridge("request-access")
+    if not (granted or {}).get("granted"):
+        raise CalctlError(
+            "Calendar access was denied. Enable it in System Settings > "
+            "Privacy & Security > Calendars, then re-run `calctl onboard`."
+        )
+    print("Access granted.\n")
+    cals = run_bridge("calendars") or []
+    writable = [c for c in cals if c.get("editable")]
+    if not writable:
+        raise CalctlError("no writable calendars found")
+    ser.print_calendars(cals)
+    cfg = load_config()
+    if sys.stdin.isatty():
+        default = next((c["title"] for c in writable if c.get("isDefault")), writable[0]["title"])
+        answer = input(f"\nDefault calendar for new events [{default}]: ").strip()
+        chosen = answer or default
+        if not any(c["title"] == chosen for c in writable):
+            raise CalctlError(f"no writable calendar named {chosen!r}")
+        cfg["default_calendar"] = chosen
+        save_config(cfg)
+        print(f"Saved. New events go to “{chosen}” (config: {CONFIG_PATH})")
+    print("\nAll set. Try: calctl today")
+
+
+def cmd_config(args):
+    cfg = load_config()
+    if not args.key:
+        print(json.dumps(cfg, indent=2))
+        return
+    if args.key not in cfg:
+        raise CalctlError(f"unknown config key {args.key!r} "
+                          f"(valid: {', '.join(sorted(cfg))})")
+    if args.value is None:
+        print(json.dumps(cfg[args.key]))
+        return
+    value: object = args.value
+    if args.value.lower() in ("null", "none", ""):
+        value = None
+    elif args.value.isdigit():
+        value = int(args.value)
+    cfg[args.key] = value
+    save_config(cfg)
+    print(f"{args.key} = {json.dumps(value)}")
+
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="calctl",
+        description="Control Apple Calendar from the command line.",
+        epilog="Run `calctl <command> --help` for command details.",
+    )
+    p.add_argument("--version", action="version", version=f"calctl {VERSION}")
+    sub = p.add_subparsers(dest="command", metavar="command")
+
+    out = argparse.ArgumentParser(add_help=False)
+    out.add_argument("--json", action="store_true", help="output JSON")
+    out.add_argument("--format", choices=["human", "table"], default="human",
+                     help="output format (default: human)")
+
+    filt = argparse.ArgumentParser(add_help=False)
+    filt.add_argument("-c", "--calendar", action="append", metavar="NAME",
+                      help="only this calendar (repeatable)")
+
+    def cmd(name, func, help, parents=(), aliases=()):
+        sp = sub.add_parser(name, help=help, parents=list(parents), aliases=list(aliases))
+        sp.set_defaults(func=func)
+        return sp
+
+    # Viewing
+    cmd("today", cmd_today, "events for today", [out, filt])
+    cmd("tomorrow", cmd_tomorrow, "events for tomorrow", [out, filt], aliases=["tmr"])
+    sp = cmd("upcoming", cmd_upcoming, "events for the next days", [out, filt])
+    sp.add_argument("--days", type=int, default=7, metavar="N", help="days ahead (default 7)")
+    sp = cmd("week", cmd_week, "events for this week", [out, filt])
+    sp.add_argument("--next", action="store_true", help="next week instead")
+    sp = cmd("month", cmd_month, "events for this month", [out, filt])
+    sp.add_argument("--next", action="store_true", help="next month instead")
+    sp = cmd("agenda", cmd_agenda, "events for an arbitrary date range", [out, filt])
+    sp.add_argument("start", help="first day (e.g. 'monday', 'jul 10')")
+    sp.add_argument("end", nargs="?", help="last day, inclusive (default: same day)")
+    sp = cmd("next", cmd_next, "the next timed event(s)", [out, filt])
+    sp.add_argument("count", nargs="?", type=int, default=1, help="how many (default 1)")
+    cmd("now", cmd_now, "what's happening right now", [out, filt])
+    sp = cmd("free", cmd_free, "free slots in a day", [out, filt])
+    sp.add_argument("day", nargs="?", help="which day (default: today)")
+    sp.add_argument("--from", dest="start", default="9:00am", metavar="TIME",
+                    help="workday start (default 9:00am)")
+    sp.add_argument("--to", dest="end", default="6pm", metavar="TIME",
+                    help="workday end (default 6pm)")
+    sp.add_argument("--min", type=int, metavar="MINUTES", help="hide gaps shorter than this")
+    sp = cmd("search", cmd_search, "search titles, locations and notes", [out, filt])
+    sp.add_argument("query")
+    sp.add_argument("--days", type=int, default=90, metavar="N", help="days ahead to search (default 90)")
+    sp.add_argument("--past", type=int, default=30, metavar="N", help="days back to search (default 30)")
+    sp = cmd("show", cmd_show, "full details of one event", [out])
+    sp.add_argument("event", help="numeric id from a listing, or an EventKit identifier")
+    sp = cmd("calendars", cmd_calendars, "list calendars", [out])
+
+    # Editing
+    sp = cmd("add", cmd_add, "create an event", [out])
+    sp.add_argument("title")
+    sp.add_argument("-s", "--start", required=True, metavar="WHEN",
+                    help="start ('tomorrow 3pm', 'jul 10', 'in 2 hours')")
+    sp.add_argument("-e", "--end", metavar="WHEN", help="end time/day")
+    sp.add_argument("-d", "--duration", metavar="DUR", help="duration ('90m', '1h30m')")
+    sp.add_argument("--all-day", action="store_true", help="all-day event")
+    sp.add_argument("--days", type=int, metavar="N", help="length in days for all-day events")
+    sp.add_argument("-c", "--calendar", metavar="NAME", help="target calendar")
+    sp.add_argument("--location", metavar="TEXT")
+    sp.add_argument("--notes", metavar="TEXT")
+    sp.add_argument("--url", metavar="URL")
+    sp.add_argument("--alarm", action="append", metavar="LEAD",
+                    help="alert before the event ('15m', '1h', '0'; repeatable)")
+    sp.add_argument("--repeat", choices=["daily", "weekly", "biweekly", "monthly", "yearly"])
+    sp.add_argument("--every", type=int, metavar="N", help="repeat interval (e.g. every 2 weeks)")
+    sp.add_argument("--until", metavar="WHEN", help="last day of the recurrence")
+    sp.add_argument("--count", type=int, metavar="N", help="number of occurrences")
+
+    sp = cmd("edit", cmd_edit, "change an event", [out])
+    sp.add_argument("event")
+    sp.add_argument("--title", metavar="TEXT")
+    sp.add_argument("-s", "--start", metavar="WHEN")
+    sp.add_argument("-e", "--end", metavar="WHEN")
+    sp.add_argument("-d", "--duration", metavar="DUR")
+    sp.add_argument("-c", "--calendar", metavar="NAME", help="move to another calendar")
+    sp.add_argument("--location", metavar="TEXT")
+    sp.add_argument("--clear-location", action="store_true")
+    sp.add_argument("--notes", metavar="TEXT")
+    sp.add_argument("--clear-notes", action="store_true")
+    sp.add_argument("--url", metavar="URL")
+    sp.add_argument("--clear-url", action="store_true")
+    sp.add_argument("--alarm", action="append", metavar="LEAD", help="replace alerts")
+    sp.add_argument("--no-alarms", action="store_true", help="remove all alerts")
+    sp.add_argument("--future", action="store_true",
+                    help="apply to this and all future occurrences")
+
+    sp = cmd("move", cmd_move, "reschedule an event, keeping its length", [out])
+    sp.add_argument("event")
+    sp.add_argument("when", help="new start ('tomorrow 3pm', 'friday')")
+    sp.add_argument("--future", action="store_true",
+                    help="apply to this and all future occurrences")
+
+    sp = cmd("delete", cmd_delete, "delete an event", aliases=["rm"])
+    sp.add_argument("event")
+    sp.add_argument("--future", action="store_true",
+                    help="also delete all future occurrences")
+    sp.add_argument("-y", "--yes", action="store_true", help="skip confirmation")
+
+    # Calendar management
+    sp = cmd("calendar-create", cmd_calendar_create, "create a calendar")
+    sp.add_argument("title")
+    sp.add_argument("--color", metavar="#RRGGBB")
+    sp.add_argument("--source", metavar="NAME", help="account (iCloud, Local, …)")
+    sp = cmd("calendar-rename", cmd_calendar_rename, "rename a calendar")
+    sp.add_argument("title")
+    sp.add_argument("new_title")
+    sp = cmd("calendar-delete", cmd_calendar_delete, "delete a calendar and its events")
+    sp.add_argument("title")
+    sp.add_argument("-y", "--yes", action="store_true", help="skip confirmation")
+
+    # Management
+    sp = cmd("export", cmd_export, "export events as ICS", [filt])
+    sp.add_argument("-s", "--start", metavar="WHEN", help="first day (default today)")
+    sp.add_argument("-e", "--end", metavar="WHEN", help="last day, inclusive")
+    sp.add_argument("--days", type=int, default=30, metavar="N",
+                    help="range length when --end is omitted (default 30)")
+    sp.add_argument("-o", "--output", metavar="FILE", help="write to file instead of stdout")
+    sp = cmd("import", cmd_import, "import events from an ICS file")
+    sp.add_argument("file", help="path to .ics file, or - for stdin")
+    sp.add_argument("-c", "--calendar", metavar="NAME", help="target calendar")
+    sp.add_argument("--dry-run", action="store_true", help="parse and report, don't create")
+    sp = cmd("open", cmd_open, "open an event in Calendar.app")
+    sp.add_argument("event")
+
+    # Setup
+    cmd("doctor", cmd_doctor, "diagnose the installation")
+    cmd("onboard", cmd_onboard, "request access and pick defaults")
+    sp = cmd("config", cmd_config, "show or change configuration")
+    sp.add_argument("key", nargs="?")
+    sp.add_argument("value", nargs="?")
+
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 0
+    try:
+        args.func(args)
+    except DateParseError as e:
+        print(f"calctl: {e}", file=sys.stderr)
+        return 2
+    except CalctlError as e:
+        print(f"calctl: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print()
+        return 130
+    except BrokenPipeError:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,67 @@
+#compdef calctl
+# zsh completion for calctl
+
+_calctl() {
+    local -a commands
+    commands=(
+        'today:events for today'
+        'tomorrow:events for tomorrow'
+        'upcoming:events for the next days'
+        'week:events for this week'
+        'month:events for this month'
+        'agenda:events for an arbitrary date range'
+        'next:the next timed event(s)'
+        'now:what is happening right now'
+        'free:free slots in a day'
+        'search:search titles, locations and notes'
+        'show:full details of one event'
+        'calendars:list calendars'
+        'add:create an event'
+        'edit:change an event'
+        'move:reschedule an event, keeping its length'
+        'delete:delete an event'
+        'calendar-create:create a calendar'
+        'calendar-rename:rename a calendar'
+        'calendar-delete:delete a calendar and its events'
+        'export:export events as ICS'
+        'import:import events from an ICS file'
+        'open:open an event in Calendar.app'
+        'doctor:diagnose the installation'
+        'onboard:request access and pick defaults'
+        'config:show or change configuration'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'calctl command' commands
+        return
+    fi
+
+    case "$words[2]" in
+        import) _files -g '*.ics' ;;
+        add|edit)
+            _arguments \
+                '--json[output JSON]' \
+                '(-s --start)'{-s,--start}'[start time]:when:' \
+                '(-e --end)'{-e,--end}'[end time]:when:' \
+                '(-d --duration)'{-d,--duration}'[duration]:duration:' \
+                '(-c --calendar)'{-c,--calendar}'[calendar]:name:' \
+                '--all-day[all-day event]' \
+                '--location[location]:text:' \
+                '--notes[notes]:text:' \
+                '--url[URL]:url:' \
+                '--alarm[alert lead time]:lead:' \
+                '--repeat[recurrence]:freq:(daily weekly biweekly monthly yearly)' \
+                '--every[interval]:n:' \
+                '--until[last day]:when:' \
+                '--count[occurrences]:n:'
+            ;;
+        *)
+            _arguments \
+                '--json[output JSON]' \
+                '--format[output format]:format:(human table)' \
+                '(-c --calendar)'{-c,--calendar}'[calendar]:name:'
+            ;;
+    esac
+}
+
+_calctl "$@"
