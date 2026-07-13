@@ -33,6 +33,38 @@ $ calctl delete 4
 
 ## Install
 
+Pick whichever you prefer — all three end at the same place. Then run
+`calctl onboard` to grant Calendar access and choose a default calendar.
+
+### Homebrew (no clone)
+
+This repo is its own [tap](https://docs.brew.sh/Taps), so there's no
+separate `homebrew-calctl` repo to add:
+
+```sh
+brew tap leeroyding/calctl https://github.com/LeeroyDing/calctl.git
+brew install leeroyding/calctl/calctl   # add --HEAD to track main
+calctl onboard
+```
+
+Homebrew compiles the EventKit bridge during install, so the Xcode
+command line tools are still required (`xcode-select --install`).
+`brew upgrade calctl` updates it; `brew uninstall calctl` removes it.
+
+### One-line script (no clone)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/LeeroyDing/calctl/main/bootstrap.sh | bash
+calctl onboard
+```
+
+`bootstrap.sh` downloads a source tarball (no `git` needed), runs
+`install.sh --bootstrap`, and cleans up after itself. Set `CALCTL_REF`
+to install a specific tag/branch, or `PREFIX` to change the install
+location.
+
+### From a clone
+
 ```sh
 git clone https://github.com/LeeroyDing/calctl.git
 cd calctl
@@ -43,6 +75,8 @@ calctl onboard
 `install.sh --bootstrap` copies the CLI to `~/.local/bin/calctl`, compiles
 `calctl-bridge` (EventKit) to `~/.local/libexec/calctl/`, creates
 `~/.config/calctl/`, and installs bash/zsh completions.
+
+---
 
 `calctl onboard` triggers the macOS Calendar-access prompt and lets you
 pick a default calendar for new events. If anything misbehaves, run
